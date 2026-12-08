@@ -74,52 +74,23 @@ const getFinder = () => {
   return finder;
 };
 
-const FW = 128, FH = 192, MW = FW / 4, MH = FH / 4;
+const FS = 224;
 
-/* 확률 지도에서 가장 큰 덩어리의 범위 */
-function largestBox(p, t) {
-  const seen = new Uint8Array(MW * MH);
-  let best = [];
-  for (let start = 0; start < MW * MH; start++) {
-    if (seen[start] || p[start] <= t) continue;
-    const comp = [start];
-    seen[start] = 1;
-    for (let n = 0; n < comp.length; n++) {
-      const i = comp[n], x = i % MW, y = i / MW | 0;
-      for (const j of [x > 0 ? i - 1 : -1, x < MW - 1 ? i + 1 : -1, y > 0 ? i - MW : -1, y < MH - 1 ? i + MW : -1])
-        if (j >= 0 && !seen[j] && p[j] > t) { seen[j] = 1; comp.push(j); }
-    }
-    if (comp.length > best.length) best = comp;
-  }
-  if (best.length < MW * MH * .12) return null;
-  const xs = best.map(i => i % MW), ys = best.map(i => i / MW | 0);
-  return [Math.min(...xs) / MW, Math.min(...ys) / MH, (Math.max(...xs) + 1) / MW, (Math.max(...ys) + 1) / MH];
-}
-
-/* 종이가 있는 범위 [x0, y0, x1, y1] (0~1). 못 찾으면 사진 전체.
-   원본·좌우·상하·180도 뒤집은 4번의 결과를 합쳐 그림자에 덜 흔들리게 함 */
+/* 종이 테두리의 8개 점 (좌상·상·우상·우·우하·하·좌하·좌, 0~1). 못 찾으면 null */
 async function findPage(src) {
   const s = await getFinder();
-  const small = resize(src, FW, FH).data;
-  const mean = new Float32Array(MW * MH);
-  let turned;
-  for (const [fx, fy] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
-    const input = new Float32Array(3 * FW * FH);
-    for (let y = 0; y < FH; y++) for (let x = 0; x < FW; x++) {
-      const i = ((fy ? FH - 1 - y : y) * FW + (fx ? FW - 1 - x : x)) * 4;
-      for (let c = 0; c < 3; c++) input[c * FW * FH + y * FW + x] = small[i + c] / 255;
-    }
-    const out = (await s.run({ image: new ort.Tensor('float32', input, [1, 3, FH, FW]) })).mask.data;
-    const p = new Float32Array(MW * MH);
-    for (let y = 0; y < MH; y++) for (let x = 0; x < MW; x++)
-      p[(fy ? MH - 1 - y : y) * MW + (fx ? MW - 1 - x : x)] = 1 / (1 + Math.exp(-out[y * MW + x]));
-    for (let i = 0; i < p.length; i++) mean[i] += p[i] / 4;
-    if (fx && fy) turned = p;
+  const small = resize(src, FS, FS).data;
+  const input = new Float32Array(3 * FS * FS);
+  for (let i = 0; i < FS * FS; i++) for (let c = 0; c < 3; c++) input[c * FS * FS + i] = small[i * 4 + c] / 255;
+  const out = await s.run({ image: new ort.Tensor('float32', input, [1, 3, FS, FS]) });
+  const p = out.points.data;
+  const pts = Array.from({ length: 8 }, (_, i) => [p[i * 2], p[i * 2 + 1]]);
+  let area = 0;
+  for (let k = 0; k < 4; k++) {
+    const a = pts[k * 2], b = pts[(k * 2 + 2) % 8];
+    area += a[0] * b[1] - b[0] * a[1];
   }
-  const box = largestBox(mean, .35), extra = largestBox(turned, .5);
-  if (!box) return [0, 0, 1, 1];
-  if (extra) { box[0] = Math.min(box[0], extra[0]); box[2] = Math.max(box[2], extra[2]); }  // 옆단이 잘리지 않게
-  return box;
+  return area / 2 > .12 ? pts : null;      // 넓이가 너무 작거나 뒤집히면 실패로 봄
 }
 
 /* box 범위(여백 5% 포함)만 잘라 펴기 모델에 넣고, 좌표는 원본 기준으로 돌려줌 */
@@ -177,6 +148,38 @@ const outline = g => UV.map(([u, v]) => at(g, u, v));
 function curve(a, m, b, t) {
   const p = 2 * (t - .5) * (t - 1), q = -4 * t * (t - 1), r = 2 * t * (t - .5);
   return [a[0] * p + m[0] * q + b[0] * r, a[1] * p + m[1] * q + b[1] * r];
+}
+
+/* 옆면 가운데 점을 정확히 중간 위치로 정리. 접히거나 잘린 모서리는 두 변을 늘여 원래 모서리를 복원 */
+function tidy(points, W, H) {
+  const P = points.map(([x, y]) => [x * W, y * H]);
+  const sides = [[0, 1, 2], [2, 3, 4], [6, 5, 4], [0, 7, 6]];
+  const along = (a, m, b) => {
+    const dx = P[b][0] - P[a][0], dy = P[b][1] - P[a][1];
+    return ((P[m][0] - P[a][0]) * dx + (P[m][1] - P[a][1]) * dy) / (dx * dx + dy * dy || 1);
+  };
+  for (const [a, m, b] of sides) {
+    const t = along(a, m, b);
+    if (Math.abs(t - .5) < .25) continue;
+    const bad = t > .5 ? b : a, far = t > .5 ? a : b;
+    const [a2, m2, b2] = sides.find(s => s !== null && (s[0] === bad || s[2] === bad) && s[1] !== m);
+    const q = P[a2 === bad ? b2 : a2], r = [P[m][0] - P[far][0], P[m][1] - P[far][1]];
+    const e = [P[m2][0] - q[0], P[m2][1] - q[1]], den = r[0] * e[1] - r[1] * e[0];
+    if (!den) continue;
+    const k = ((q[0] - P[far][0]) * e[1] - (q[1] - P[far][1]) * e[0]) / den;
+    const c = [P[far][0] + r[0] * k, P[far][1] + r[1] * k];
+    if (Math.hypot(c[0] - P[bad][0], c[1] - P[bad][1]) > .2 * Math.max(W, H)) continue;
+    P[bad] = c;
+    P[m] = [(P[far][0] + c[0]) / 2, (P[far][1] + c[1]) / 2];
+  }
+  for (const [a, m, b] of sides) {
+    const t = Math.max(.25, Math.min(.75, along(a, m, b)));
+    for (let i = 0; i < 2; i++) {
+      const off = P[m][i] - (P[a][i] + (P[b][i] - P[a][i]) * t);
+      P[m][i] = (P[a][i] + P[b][i]) / 2 + off / (4 * t * (1 - t));
+    }
+  }
+  return P.map(([x, y]) => [x / W, y / H]);
 }
 
 /* 사용자가 옮긴 테두리만큼 격자 전체를 부드럽게 이동 (AI가 편 안쪽 모양은 유지) */
@@ -474,16 +477,95 @@ function sharpen(img, amount) {
   }
 }
 
+/* 조명 때문에 생긴 색 끼를 대부분 제거 */
+const balance = tint => tint.map(t => Math.pow(1 / Math.max(.7, Math.min(1.3, t)), .8));
+
+/* 조명 보정 후의 밝기 분포를 보고 흰색점·검정점·진하기를 정함 */
+function levels(img, S, w, h, tint) {
+  const W = 500, H = Math.max(8, Math.round(500 * img.height / img.width));
+  const d = resize(img, W, H).data, wb = balance(tint);
+  const hist = new Float64Array(160);
+  let total = 0;
+  for (let y = H * .03 | 0; y < H * .97; y++) for (let x = W * .03 | 0; x < W * .97; x++) {
+    const o = (y * W + x) * 4;
+    const light = S[Math.min(h - 1, y * h / H | 0) * w + Math.min(w - 1, x * w / W | 0)];
+    const l = (0.299 * d[o] * wb[0] + 0.587 * d[o + 1] * wb[1] + 0.114 * d[o + 2] * wb[2]) / light;
+    hist[Math.max(0, Math.min(159, l * 100 | 0))]++;
+    total++;
+  }
+  const at = q => { let c = 0, i = 0; while (i < 159 && (c += hist[i]) < total * q) i++; return i / 100; };
+  let paper = 100, best = -1;                // 가장 흔한 밝은 값 = 종이색
+  for (let i = 82; i < 118; i++) {
+    const v = hist[i - 1] + hist[i] + hist[i + 1];
+    if (v > best) { best = v; paper = i / 100; }
+  }
+  let low = paper * 100, c = 0;              // 종이색보다 어두운 쪽 절반의 퍼짐 = 종이 잡티 정도
+  while (low > 60 && (c += hist[low | 0]) < best / 3 * 2.2) low--;
+  const noise = Math.max(.02, Math.min(.07, paper - low / 100));
+  const ink = at(.015);                      // 가장 진한 글씨의 밝기
+  const white = Math.max(.86, Math.min(1.02, paper - noise));
+  const black = Math.max(.03, Math.min(.26, ink * .6));
+  const faint = Math.max(0, Math.min(1, (ink - .25) / .35));   // 글씨가 흐린 사진일수록 1
+  return { white, black, gamma: 1.08 + faint * .24, sharp: .5 + faint * .3 };
+}
+
+/* 글씨 획만 더 진하게 하기 위한 도구: 휘도와 그 주변 평균(박스 블러) */
+function neighbourhood(img) {
+  const W = img.width, H = img.height, D = img.data, r = Math.max(3, Math.round(Math.max(W, H) / 220));
+  const Y = new Float32Array(W * H), T = new Float32Array(W * H), B = new Float32Array(W * H), M = new Float32Array(W * H);
+  for (let i = 0; i < W * H; i++) Y[i] = .299 * D[i * 4] + .587 * D[i * 4 + 1] + .114 * D[i * 4 + 2];
+  const blur = (src, dst, n, m, step, line) => {
+    for (let a = 0; a < m; a++) {
+      const o = a * line;
+      let sum = 0;
+      for (let k = -r; k <= r; k++) sum += src[o + Math.max(0, Math.min(n - 1, k)) * step];
+      for (let k = 0; k < n; k++) {
+        dst[o + k * step] = sum / (2 * r + 1);
+        sum += src[o + Math.min(n - 1, k + r + 1) * step] - src[o + Math.max(0, k - r) * step];
+      }
+    }
+  };
+  blur(Y, T, W, H, 1, W);
+  blur(T, B, H, W, W, 1);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {        // 3×3 평균 (입자 억제용)
+    let sum = 0;
+    for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++)
+      sum += Y[Math.max(0, Math.min(H - 1, y + a)) * W + Math.max(0, Math.min(W - 1, x + b))];
+    M[y * W + x] = sum / 9;
+  }
+  return { Y, B, M };
+}
+
+/* 글씨 획의 밝기(종이=1). 큰 그림이나 사진은 제외하고 가는 획만 봄 */
+function strokeLevel(Y, B, W, H, S, w, h) {
+  const hist = new Float64Array(100);
+  let n = 0;
+  for (let y = 2; y < H - 2; y += 3) for (let x = 2; x < W - 2; x += 3) {
+    const i = y * W + x, light = S[Math.min(h - 1, y * h / H | 0) * w + Math.min(w - 1, x * w / W | 0)];
+    if ((B[i] - Y[i]) / light < .08 || B[i] / light < .78) continue;
+    hist[Math.max(0, Math.min(99, Y[i] / light * 100 | 0))]++;
+    n++;
+  }
+  if (n < W * H / 9 * .002) return .5;
+  let c = 0, i = 0;
+  while (i < 99 && (c += hist[i]) < n * .25) i++;
+  return i / 100;
+}
+
 function whiten(img, bright, ink, gray) {
   const W = img.width, H = img.height, D = img.data;
   const { surface: S, w, h, tint } = lighting(img);
-  const white = 1.02 - bright * 0.16;    // 이 값보다 밝으면 흰색
-  const black = 0.03 + ink * 0.22;       // 이 값보다 어두우면 검정
-  const gamma = 1 + ink * 0.6;
+  // 페이지마다 자동으로 정함. 슬라이더는 가운데(0.5)가 자동이고 양옆은 미세 조절
+  const auto = levels(img, S, w, h, tint);
+  const white = auto.white - (bright - .5) * 0.14;                        // 이 값보다 밝으면 흰색
+  const { Y, B, M } = neighbourhood(img);
+  const faint = Math.max(0, Math.min(1, (strokeLevel(Y, B, W, H, S, w, h) - .45) / .25));
+  const boost = Math.max(0, .2 + faint * .9 + (ink - .5) * 1.2);         // 획을 더 진하게 하는 정도
+  const black = Math.max(0, Math.min(.55, Math.max(.1, auto.black) + (ink - .5) * .3)); // 이 값보다 어두우면 검정
+  const gamma = Math.min(auto.gamma, 1.18) + (ink - .5) * .5;
   const tone = new Float32Array(1601);
   for (let i = 0; i <= 1600; i++) tone[i] = 255 * Math.pow(Math.max(0, Math.min(1, (i / 1000 - black) / (white - black))), gamma);
-  // 조명 때문에 생긴 색 끼를 절반 이상 제거
-  const wb = tint.map(t => Math.pow(1 / Math.max(.7, Math.min(1.3, t)), .8));
+  const wb = balance(tint);
   for (let y = 0; y < H; y++) {
     const fy = Math.max(0, Math.min(h - 1.001, (y + .5) * h / H - .5)), y0 = fy | 0, v = fy - y0;
     for (let x = 0; x < W; x++) {
@@ -491,8 +573,13 @@ function whiten(img, bright, ink, gray) {
       const i = y0 * w + x0;
       const light = (S[i] * (1 - u) + S[i + 1] * u) * (1 - v) + (S[i + w] * (1 - u) + S[i + w + 1] * u) * v;
       const o = (y * W + x) * 4;
-      const r = D[o] * wb[0] / light, g = D[o + 1] * wb[1] / light, b = D[o + 2] * wb[2] / light;
-      const l = 0.299 * r + 0.587 * g + 0.114 * b;
+      let r = D[o] * wb[0] / light, g = D[o + 1] * wb[1] / light, b = D[o + 2] * wb[2] / light;
+      let l = 0.299 * r + 0.587 * g + 0.114 * b;
+      const dip = (B[y * W + x] - M[y * W + x]) / light - .02;          // 주변보다 어두운 만큼 (종이 잡티는 무시)
+      if (dip > 0 && l > .02) {
+        const f = Math.max(.4, 1 - boost * dip / l);
+        r *= f; g *= f; b *= f; l *= f;
+      }
       const t = tone[Math.min(1600, l * 1000 | 0)];
       if (gray) { D[o] = D[o + 1] = D[o + 2] = t; continue; }
       const k = t / (l + 1e-4);
@@ -507,26 +594,24 @@ function whiten(img, bright, ink, gray) {
       D[o + 2] = t + (b * k - t) * sat;
     }
   }
-  sharpen(img, .3 + ink);
+  sharpen(img, Math.min(auto.sharp, .55));
 }
 
 /* ---------- 메시지 ---------- */
 const jobs = {
   async dewarp({ file, rotate, flatten, points }) {
     const src = await decode(file, rotate);
-    let grid = identityGrid(), warning = '';
+    let target = points, grid = identityGrid(), warning = '';
     if (flatten) {
       try {
-        let box;
-        if (points) {
-          const xs = points.map(p => p[0]), ys = points.map(p => p[1]);
-          box = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
-        } else box = await findPage(src);
-        grid = await predictGrid(src, box);
+        if (!target) target = await findPage(src);
+        if (!target) warning = '종이를 찾지 못했어요. "모서리" 버튼으로 맞춰 주세요.';
+        const xs = target ? target.map(p => p[0]) : [0, 1], ys = target ? target.map(p => p[1]) : [0, 1];
+        grid = await predictGrid(src, [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]);
       } catch (e) { warning = '펴기에 실패해 원본 모양을 사용했어요: ' + e.message; }
     }
-    if (points) grid = fitOutline(grid, points);        // 직접 맞춘 모서리가 우선
-    const img = flatten || points ? remap(src, grid, ...sizeOf(src, grid)) : src;
+    if (target) grid = fitOutline(grid, tidy(target, src.width, src.height));   // 테두리는 찾은(또는 직접 맞춘) 위치에 정확히 맞춤
+    const img = flatten || target ? remap(src, grid, ...sizeOf(src, grid)) : src;
     return { base: await encode(img, 0.95), warning, outline: outline(grid) };
   },
   async render({ base, finger, mode, bright, strength, edit, editW, editH }) {

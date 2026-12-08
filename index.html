@@ -43,7 +43,7 @@ dialog::backdrop{background:#000a}
 </head>
 <body>
 <header>
-  <h1>펴스캔 <small style="font-size:12px;color:var(--sub)">v3</small></h1>
+  <h1>펴스캔 <small style="font-size:12px;color:var(--sub)">v4</small></h1>
   <p>책·문서 사진을 펴서 PDF로. 사진은 이 기기 안에서만 처리돼요.</p>
   <p id="offline"></p>
 </header>
@@ -62,8 +62,9 @@ dialog::backdrop{background:#000a}
         <option value="original">원본 그대로</option>
       </select>
     </label>
-    <label>밝기 <input id="bright" type="range" min="0" max="1" step="0.1" value="0.3"></label>
-    <label>글자 진하기 <input id="strength" type="range" min="0" max="1" step="0.1" value="0.6"></label>
+    <label>밝기 <input id="bright" type="range" min="0" max="1" step="0.1" value="0.5"></label>
+    <label>글자 진하기 <input id="strength" type="range" min="0" max="1" step="0.1" value="0.5"></label>
+    <span style="color:var(--sub);font-size:12px">밝기·진하기는 사진마다 자동 (슬라이더 가운데 = 자동)</span>
   </div>
   <div id="empty">사진을 넣으면 여기에 페이지가 쌓여요.<br>종이 네 귀퉁이가 다 보이게, 어두운 바닥 위에서 찍으면 가장 잘 펴져요.</div>
   <div id="pages"></div>
@@ -92,7 +93,7 @@ dialog::backdrop{background:#000a}
 </dialog>
 
 <dialog id="corners">
-  <div>파란 선을 종이 가장자리에 맞춰 주세요. 큰 점은 모서리, 작은 점은 휜 정도예요.</div>
+  <div>점을 끌어 파란 선을 종이 가장자리에 맞추고 <b>적용</b>을 눌러 주세요. 큰 점은 모서리, 작은 점은 휜 정도예요.</div>
   <canvas id="cornerCanvas"></canvas>
   <div class="row" style="justify-content:flex-end;gap:6px">
     <button id="cAuto">자동으로 되돌리기</button><button id="cCancel">취소</button><button id="cApply" class="primary">적용</button>

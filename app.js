@@ -82,14 +82,14 @@ function draw() {
       t.append(img);
     } else t.textContent = p.failed === outKey(p, o) ? '처리하지 못했어요' : '처리 중…';
     el.querySelector('.warn').textContent = p.warning || '';
-    for (const b of el.querySelectorAll('[data-a=edit],[data-a=corner]')) b.disabled = !done || busy;
+    for (const b of el.querySelectorAll('[data-a=edit],[data-a=corner]')) b.disabled = !done;   // 다른 쪽을 처리하는 중에도 사용 가능
     el.onclick = e => {
       const a = e.target.dataset.a;
       if (!a) return;
       const j = a === 'up' ? i - 1 : a === 'down' ? i + 1 : -1;
       if (j >= 0 && j < pages.length) [pages[i], pages[j]] = [pages[j], pages[i]];
       if (a === 'rotate') { p.rotate = (p.rotate + 90) % 360; p.points = null; p.shape++; }
-      if (a === 'corner') return openCorners(p);
+      if (a === 'corner') return openCorners(p).catch(err => alert('모서리 화면을 열지 못했어요: ' + err.message));
       if (a === 'del') { URL.revokeObjectURL(p.url); pages.splice(i, 1); }
       if (a === 'edit') return openEditor(p);
       draw(); pump();
@@ -183,7 +183,7 @@ async function openCorners(p) {
   pg.drawImage(bmp, -bmp.width * k / 2, -bmp.height * k / 2, bmp.width * k, bmp.height * k);
   bmp.close();
   cc.width = photo.width + pad * 2; cc.height = photo.height + pad * 2;
-  co = { p, photo, pad, points: p.outline.map(q => q.slice()), drag: -1 };
+  co = { p, photo, pad, points: p.outline.map(q => q.map(v => Math.max(0, Math.min(1, v)))), drag: -1 };
   drawCorners();
   $('corners').showModal();
 }
@@ -212,9 +212,10 @@ cc.onpointerdown = e => {
   const [x, y] = pointer(e);
   const d = co.points.map(q => { const [a, b] = toCanvas(q); return Math.hypot(a - x, b - y); });
   const i = d.indexOf(Math.min(...d));
-  if (d[i] > 90) return;
+  if (d[i] > 160) return;
   co.drag = i;
   co.last = [x, y];
+  e.preventDefault();
   cc.setPointerCapture(e.pointerId);
   drawCorners();
 };
