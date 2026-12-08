@@ -22,12 +22,14 @@ let busy = false;
 
 const options = () => ({
   flatten: $('flatten').checked,
+  trim: $('trim').checked,
   finger: $('finger').checked,
   mode: $('mode').value,
+  bright: Number($('bright').value),
   strength: Number($('strength').value)
 });
-const baseKey = (p, o) => `${p.rotate}|${o.flatten}`;
-const outKey = (p, o) => `${baseKey(p, o)}|${o.finger}|${o.mode}|${o.strength}|${p.version}`;
+const baseKey = (p, o) => `${p.rotate}|${o.flatten}|${o.trim}|${p.shape}`;
+const outKey = (p, o) => `${baseKey(p, o)}|${o.finger}|${o.mode}|${o.bright}|${o.strength}|${p.version}`;
 const stale = (p, o = options()) => p.key !== outKey(p, o) && p.failed !== outKey(p, o);
 
 /* 바뀐 페이지만 한 장씩 다시 처리 */
@@ -43,8 +45,8 @@ async function pump() {
     try {
       if (p.baseKey !== bk) {
         $('status').textContent = `${pages.indexOf(p) + 1}쪽 펴는 중… (처음 한 번은 모델을 불러와서 느려요)`;
-        const r = await call('dewarp', { file: p.file, rotate: p.rotate, flatten: o.flatten });
-        p.base = r.base; p.baseKey = bk; p.warning = r.warning;
+        const r = await call('dewarp', { file: p.file, rotate: p.rotate, flatten: o.flatten, trim: o.trim, points: p.points });
+        p.base = r.base; p.baseKey = bk; p.outline = r.outline; p.warning = r.warning;
         p.edit = null;  // 모양이 바뀌면 손으로 칠한 위치는 무효
       }
       $('status').textContent = `${pages.indexOf(p) + 1}쪽 다듬는 중…`;
@@ -72,7 +74,7 @@ function draw() {
       <div class="row"><span class="num">${i + 1}쪽</span>
         <button data-a="up" title="앞으로">←</button><button data-a="down" title="뒤로">→</button>
         <button data-a="rotate" title="90도 회전">⟳</button>
-        <button data-a="edit">지우개</button><button data-a="del" title="삭제">✕</button></div>
+        <button data-a="corner">모서리</button><button data-a="edit">지우개</button><button data-a="del" title="삭제">✕</button></div>
       <div class="warn"></div>`;
     const t = el.querySelector('.thumb');
     if (done) {
@@ -81,13 +83,14 @@ function draw() {
       t.append(img);
     } else t.textContent = p.failed === outKey(p, o) ? '처리하지 못했어요' : '처리 중…';
     el.querySelector('.warn').textContent = p.warning || '';
-    el.querySelector('[data-a=edit]').disabled = !done || busy;
+    for (const b of el.querySelectorAll('[data-a=edit],[data-a=corner]')) b.disabled = !done || busy;
     el.onclick = e => {
       const a = e.target.dataset.a;
       if (!a) return;
       const j = a === 'up' ? i - 1 : a === 'down' ? i + 1 : -1;
       if (j >= 0 && j < pages.length) [pages[i], pages[j]] = [pages[j], pages[i]];
-      if (a === 'rotate') p.rotate = (p.rotate + 90) % 360;
+      if (a === 'rotate') { p.rotate = (p.rotate + 90) % 360; p.points = null; p.shape++; }
+      if (a === 'corner') return openCorners(p);
       if (a === 'del') { URL.revokeObjectURL(p.url); pages.splice(i, 1); }
       if (a === 'edit') return openEditor(p);
       draw(); pump();
@@ -101,11 +104,11 @@ function draw() {
 }
 
 function add(list) {
-  for (const file of list) pages.push({ file, rotate: 0, version: 0 });
+  for (const file of list) pages.push({ file, rotate: 0, version: 0, shape: 0, points: null });
   draw(); pump();
 }
 for (const id of ['cam', 'files']) $(id).onchange = e => { add([...e.target.files]); e.target.value = ''; };
-for (const id of ['flatten', 'finger', 'mode', 'strength']) $(id).onchange = () => { draw(); pump(); };
+for (const id of ['flatten', 'trim', 'finger', 'mode', 'bright', 'strength']) $(id).onchange = () => { draw(); pump(); };
 
 /* ---------- 지우개 편집 ---------- */
 const cv = $('canvas'), g = cv.getContext('2d');
@@ -163,6 +166,80 @@ $('bApply').onclick = () => {
   ed.p.edit = ed.edit; ed.p.version++;
   $('editor').close(); draw(); pump();
 };
+
+/* ---------- 모서리 맞추기 (원본 사진 위에서 8개 점 끌기) ---------- */
+const cc = $('cornerCanvas'), cg = cc.getContext('2d');
+let co = null;
+
+async function openCorners(p) {
+  const bmp = await createImageBitmap(p.file, { imageOrientation: 'from-image' });
+  const swap = p.rotate % 180 !== 0;
+  const W = swap ? bmp.height : bmp.width, H = swap ? bmp.width : bmp.height;
+  const k = 1200 / Math.max(W, H), pad = 60;
+  const photo = document.createElement('canvas');
+  photo.width = W * k; photo.height = H * k;
+  const pg = photo.getContext('2d');
+  pg.translate(photo.width / 2, photo.height / 2);
+  pg.rotate(p.rotate * Math.PI / 180);
+  pg.drawImage(bmp, -bmp.width * k / 2, -bmp.height * k / 2, bmp.width * k, bmp.height * k);
+  bmp.close();
+  cc.width = photo.width + pad * 2; cc.height = photo.height + pad * 2;
+  co = { p, photo, pad, points: p.outline.map(q => q.slice()), drag: -1 };
+  drawCorners();
+  $('corners').showModal();
+}
+const toCanvas = ([x, y]) => [co.pad + x * co.photo.width, co.pad + y * co.photo.height];
+function drawCorners() {
+  cg.fillStyle = '#222';
+  cg.fillRect(0, 0, cc.width, cc.height);
+  cg.drawImage(co.photo, co.pad, co.pad);
+  const P = co.points.map(toCanvas);
+  cg.beginPath();
+  cg.moveTo(...P[0]);
+  for (const [a, m, b] of [[0, 1, 2], [2, 3, 4], [4, 5, 6], [6, 7, 0]]) {
+    cg.quadraticCurveTo(2 * P[m][0] - (P[a][0] + P[b][0]) / 2, 2 * P[m][1] - (P[a][1] + P[b][1]) / 2, ...P[b]);
+  }
+  cg.strokeStyle = '#2f7bff'; cg.lineWidth = 5; cg.stroke();
+  P.forEach(([x, y], i) => {
+    cg.beginPath(); cg.arc(x, y, i % 2 ? 14 : 20, 0, 7);
+    cg.fillStyle = i === co.drag ? '#2f7bff' : '#fffc'; cg.fill(); cg.stroke();
+  });
+}
+const pointer = e => {
+  const r = cc.getBoundingClientRect();
+  return [(e.clientX - r.left) * cc.width / r.width, (e.clientY - r.top) * cc.height / r.height];
+};
+cc.onpointerdown = e => {
+  const [x, y] = pointer(e);
+  const d = co.points.map(q => { const [a, b] = toCanvas(q); return Math.hypot(a - x, b - y); });
+  const i = d.indexOf(Math.min(...d));
+  if (d[i] > 90) return;
+  co.drag = i;
+  co.last = [x, y];
+  cc.setPointerCapture(e.pointerId);
+  drawCorners();
+};
+cc.onpointermove = e => {
+  if (!co || co.drag < 0) return;
+  const [x, y] = pointer(e), i = co.drag;
+  const dx = (x - co.last[0]) / co.photo.width, dy = (y - co.last[1]) / co.photo.height;
+  co.last = [x, y];
+  const move = (k, f) => {
+    co.points[k][0] = Math.max(0, Math.min(1, co.points[k][0] + dx * f));
+    co.points[k][1] = Math.max(0, Math.min(1, co.points[k][1] + dy * f));
+  };
+  move(i, 1);
+  if (i % 2 === 0) { move((i + 1) % 8, .5); move((i + 7) % 8, .5); }  // 모서리를 옮기면 옆 가운데 점도 따라감
+  drawCorners();
+};
+cc.onpointerup = cc.onpointercancel = () => { if (co) { co.drag = -1; drawCorners(); } };
+const closeCorners = points => {
+  if (points !== undefined) { co.p.points = points; co.p.shape++; }
+  $('corners').close(); draw(); pump();
+};
+$('cAuto').onclick = () => closeCorners(null);
+$('cCancel').onclick = () => closeCorners();
+$('cApply').onclick = () => closeCorners(co.points);
 
 /* ---------- PDF ---------- */
 $('save').onclick = async () => {

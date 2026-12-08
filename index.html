@@ -36,13 +36,14 @@ footer .row{max-width:928px;margin:0 auto;justify-content:space-between;flex-wra
 #empty{text-align:center;color:var(--sub);padding:50px 10px}
 dialog{border:0;border-radius:12px;padding:12px;max-width:96vw;max-height:96vh}
 dialog::backdrop{background:#000a}
+#cornerCanvas{display:block;max-width:calc(96vw - 24px);max-height:70vh;touch-action:none;margin:8px auto}
 #canvas{display:block;max-width:calc(96vw - 24px);max-height:70vh;touch-action:none;cursor:crosshair;margin:8px auto}
 .on{background:var(--blue);color:#fff;border-color:var(--blue)}
 </style>
 </head>
 <body>
 <header>
-  <h1>펴스캔</h1>
+  <h1>펴스캔 <small style="font-size:12px;color:var(--sub)">v2</small></h1>
   <p>책·문서 사진을 펴서 PDF로. 사진은 이 기기 안에서만 처리돼요.</p>
   <p id="offline"></p>
 </header>
@@ -53,6 +54,7 @@ dialog::backdrop{background:#000a}
   </div>
   <div class="panel row">
     <label><input id="flatten" type="checkbox" checked> 구부러진 페이지 펴기</label>
+    <label><input id="trim" type="checkbox" checked> 책상색 자동 자르기</label>
     <label><input id="finger" type="checkbox"> 손가락 제거</label>
     <label>배경
       <select id="mode">
@@ -61,7 +63,8 @@ dialog::backdrop{background:#000a}
         <option value="original">원본 그대로</option>
       </select>
     </label>
-    <label>글자 진하기 <input id="strength" type="range" min="0" max="1" step="0.1" value="0.4"></label>
+    <label>밝기 <input id="bright" type="range" min="0" max="1" step="0.1" value="0.5"></label>
+    <label>글자 진하기 <input id="strength" type="range" min="0" max="1" step="0.1" value="0.5"></label>
   </div>
   <div id="empty">사진을 넣으면 여기에 페이지가 쌓여요.<br>종이 네 귀퉁이가 다 보이게, 어두운 바닥 위에서 찍으면 가장 잘 펴져요.</div>
   <div id="pages"></div>
@@ -86,6 +89,14 @@ dialog::backdrop{background:#000a}
   <div class="row" style="justify-content:space-between">
     <span class="warn">빨간 부분이 종이색으로 채워져요. 가려진 글자는 복원되지 않아요.</span>
     <span><button id="bReset">초기화</button> <button id="bCancel">취소</button> <button id="bApply" class="primary">적용</button></span>
+  </div>
+</dialog>
+
+<dialog id="corners">
+  <div>파란 선을 종이 가장자리에 맞춰 주세요. 큰 점은 모서리, 작은 점은 휜 정도예요.</div>
+  <canvas id="cornerCanvas"></canvas>
+  <div class="row" style="justify-content:flex-end;gap:6px">
+    <button id="cAuto">자동으로 되돌리기</button><button id="cCancel">취소</button><button id="cApply" class="primary">적용</button>
   </div>
 </dialog>
 

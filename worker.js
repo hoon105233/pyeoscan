@@ -3,7 +3,7 @@ importScripts('./vendor/ort.wasm.min.js');
 ort.env.wasm.wasmPaths = new URL('./vendor/', self.location.href).href;
 ort.env.wasm.numThreads = 1;
 
-const MAX_SIDE = 2400;
+const MAX_SIDE = 3200;
 let session = null;
 
 async function getSession() {
@@ -65,7 +65,7 @@ function resize(img, w, h) {
 /* ---------- 1. 페이지 펴기 ---------- */
 const IW = 488, IH = 712, GW = 31, GH = 45;
 
-async function dewarp(src) {
+async function predictGrid(src) {
   const s = await getSession();
   const small = resize(src, IW, IH).data;
   const n = IW * IH;
@@ -79,34 +79,135 @@ async function dewarp(src) {
   const out = await s.run({ [s.inputNames[0]]: new ort.Tensor('float16', input, [1, 3, IH, IW]) });
   const t = out[s.outputNames[0]];
   const raw = t.data;
-  const grid = new Float32Array(2 * GW * GH);
   const half = t.type === 'float16' && raw instanceof Uint16Array;
-  for (let i = 0; i < grid.length; i++) grid[i] = half ? fromHalf(raw[i]) : raw[i];
-  return remap(src, grid);
+  const N = GW * GH, X = new Float32Array(N), Y = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    X[i] = ((half ? fromHalf(raw[i]) : raw[i]) + 1) / 2;
+    Y[i] = ((half ? fromHalf(raw[N + i]) : raw[N + i]) + 1) / 2;
+  }
+  return { X, Y };   // 원본 사진 기준 0~1 좌표
 }
 
-function remap(src, grid) {
-  const W = src.width, H = src.height, S = src.data, N = GW * GH;
-  const X = new Float32Array(N), Y = new Float32Array(N);
-  for (let i = 0; i < N; i++) {
-    X[i] = (grid[i] + 1) * (W - 1) / 2;
-    Y[i] = (grid[N + i] + 1) * (H - 1) / 2;
-  }
-  // 격자의 실제 길이로 펼친 종이의 가로세로 비율 추정
-  let rw = 0, ch = 0;
-  for (let y = 0; y < GH; y++)
-    for (let x = 1; x < GW; x++) { const i = y * GW + x; rw += Math.hypot(X[i] - X[i - 1], Y[i] - Y[i - 1]); }
-  for (let x = 0; x < GW; x++)
-    for (let y = 1; y < GH; y++) { const i = y * GW + x; ch += Math.hypot(X[i] - X[i - GW], Y[i] - Y[i - GW]); }
-  let w = rw / GH, h = ch / GW;
-  const k = Math.min(MAX_SIDE / Math.max(w, h), Math.max(1, 1400 / Math.max(w, h)));
-  w = Math.max(200, Math.round(w * k)); h = Math.max(200, Math.round(h * k));
+function identityGrid() {
+  const X = new Float32Array(GW * GH), Y = new Float32Array(GW * GH);
+  for (let j = 0; j < GH; j++) for (let i = 0; i < GW; i++) { X[j * GW + i] = i / (GW - 1); Y[j * GW + i] = j / (GH - 1); }
+  return { X, Y };
+}
 
+/* 격자에서 (u, v) 위치의 원본 좌표 */
+function at(g, u, v) {
+  const gx = Math.max(0, Math.min(1, u)) * (GW - 1), gy = Math.max(0, Math.min(1, v)) * (GH - 1);
+  const x0 = Math.min(gx | 0, GW - 2), y0 = Math.min(gy | 0, GH - 2), fx = gx - x0, fy = gy - y0, i = y0 * GW + x0;
+  const a = (1 - fx) * (1 - fy), b = fx * (1 - fy), c = (1 - fx) * fy, d = fx * fy;
+  return [g.X[i] * a + g.X[i + 1] * b + g.X[i + GW] * c + g.X[i + GW + 1] * d,
+          g.Y[i] * a + g.Y[i + 1] * b + g.Y[i + GW] * c + g.Y[i + GW + 1] * d];
+}
+
+/* 테두리 8점: 좌상, 상중, 우상, 우중, 우하, 하중, 좌하, 좌중 */
+const UV = [[0, 0], [.5, 0], [1, 0], [1, .5], [1, 1], [.5, 1], [0, 1], [0, .5]];
+const outline = g => UV.map(([u, v]) => at(g, u, v));
+
+/* 세 점(시작, 가운데, 끝)을 지나는 곡선 */
+function curve(a, m, b, t) {
+  const p = 2 * (t - .5) * (t - 1), q = -4 * t * (t - 1), r = 2 * t * (t - .5);
+  return [a[0] * p + m[0] * q + b[0] * r, a[1] * p + m[1] * q + b[1] * r];
+}
+
+/* 사용자가 옮긴 테두리만큼 격자 전체를 부드럽게 이동 (AI가 편 안쪽 모양은 유지) */
+function fitOutline(g, target) {
+  const base = outline(g);
+  const d = target.map((p, i) => [p[0] - base[i][0], p[1] - base[i][1]]);
+  const out = { X: new Float32Array(GW * GH), Y: new Float32Array(GW * GH) };
+  for (let j = 0; j < GH; j++) for (let i = 0; i < GW; i++) {
+    const u = i / (GW - 1), v = j / (GH - 1), k = j * GW + i;
+    const T = curve(d[0], d[1], d[2], u), B = curve(d[6], d[5], d[4], u);
+    const L = curve(d[0], d[7], d[6], v), R = curve(d[2], d[3], d[4], v);
+    for (const [c, arr, from] of [[0, out.X, g.X], [1, out.Y, g.Y]]) {
+      const corner = (1 - u) * (1 - v) * d[0][c] + u * (1 - v) * d[2][c] + u * v * d[4][c] + (1 - u) * v * d[6][c];
+      arr[k] = from[k] + (1 - v) * T[c] + v * B[c] + (1 - u) * L[c] + u * R[c] - corner;
+    }
+  }
+  return out;
+}
+
+/* 펼친 결과의 가장자리에 남은 책상색을 찾아 격자를 안쪽으로 당김 */
+function trimDesk(src, g) {
+  const w = 240, h = 340;
+  const d = remap(src, g, w, h).data;
+  const lum = i => 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+  const centre = [];
+  for (let y = h * .15 | 0; y < h * .85; y += 3) for (let x = w * .15 | 0; x < w * .85; x += 3) centre.push((y * w + x) * 4);
+  centre.sort((a, b) => lum(b) - lum(a));
+  const paper = centre.slice(0, centre.length >> 1);
+  const med = f => paper.map(f).sort((a, b) => a - b)[paper.length >> 1];
+  const pl = med(lum), prg = med(i => (d[i] - d[i + 1]) / (lum(i) + 1)), pgb = med(i => (d[i + 1] - d[i + 2]) / (lum(i) + 1));
+  const isDesk = (x, y) => {
+    const i = (y * w + x) * 4, l = lum(i);
+    return l < pl * .45 || Math.abs((d[i] - d[i + 1]) / (l + 1) - prg) + Math.abs((d[i + 1] - d[i + 2]) / (l + 1) - pgb) > .13;
+  };
+  // 한쪽 변: 가장자리부터 안으로 들어가며 책상색이 끝나는 깊이(0~1)
+  function side(count, len, get) {
+    const depth = [];
+    for (let k = 0; k < count; k++) {
+      let last = 0, gap = 0;
+      for (let t = 0; t < len * .22; t++) {
+        if (get(k, t)) { last = t + 1; gap = 0; }
+        else if (++gap > len * .035) break;
+      }
+      depth.push(last / len);
+    }
+    if (depth.filter(v => v > .008).length < count * .3) return () => 0;
+    // 튀는 값(손가락 등)을 걸러 가며 2차 곡선 맞춤
+    let use = depth.map((_, k) => k), c = [0, 0, 0];
+    for (let pass = 0; pass < 3; pass++) {
+      const M = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]];
+      for (const k of use) {
+        const t = k / (count - 1), r = [1, t, t * t];
+        for (let a = 0; a < 3; a++) { for (let b = 0; b < 3; b++) M[a][b] += r[a] * r[b]; M[a][3] += r[a] * depth[k]; }
+      }
+      for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) if (a !== b) {
+        const f = M[b][a] / M[a][a];
+        for (let n = a; n < 4; n++) M[b][n] -= f * M[a][n];
+      }
+      c = [0, 1, 2].map(a => M[a][3] / M[a][a]);
+      const err = k => { const t = k / (count - 1); return depth[k] - (c[0] + c[1] * t + c[2] * t * t); };
+      const next = depth.map((_, k) => k).filter(k => Math.abs(err(k)) < .025);
+      if (next.length < count * .3) break;
+      use = next;
+    }
+    return t => { const v = c[0] + c[1] * t + c[2] * t * t; return v > .004 ? Math.min(.22, v + .006) : 0; };
+  }
+  const top = side(w, h, (x, t) => isDesk(x, t)), bottom = side(w, h, (x, t) => isDesk(x, h - 1 - t));
+  const left = side(h, w, (y, t) => isDesk(t, y)), right = side(h, w, (y, t) => isDesk(w - 1 - t, y));
+  const out = { X: new Float32Array(GW * GH), Y: new Float32Array(GW * GH) };
+  for (let j = 0; j < GH; j++) for (let i = 0; i < GW; i++) {
+    const u = i / (GW - 1), v = j / (GH - 1);
+    const [x, y] = at(g, left(v) + u * (1 - left(v) - right(v)), top(u) + v * (1 - top(u) - bottom(u)));
+    out.X[j * GW + i] = x; out.Y[j * GW + i] = y;
+  }
+  return out;
+}
+
+/* 격자의 실제 길이로 펼친 종이의 크기 추정 */
+function sizeOf(src, g) {
+  const W = src.width, H = src.height;
+  const dist = (i, j) => Math.hypot((g.X[i] - g.X[j]) * W, (g.Y[i] - g.Y[j]) * H);
+  let rw = 0, ch = 0;
+  for (let y = 0; y < GH; y++) for (let x = 1; x < GW; x++) rw += dist(y * GW + x, y * GW + x - 1);
+  for (let x = 0; x < GW; x++) for (let y = 1; y < GH; y++) ch += dist(y * GW + x, (y - 1) * GW + x);
+  const w = rw / GH, h = ch / GW;
+  const k = Math.min(MAX_SIDE / Math.max(w, h), Math.max(1, 2200 / Math.max(w, h)));
+  return [Math.max(200, Math.round(w * k)), Math.max(200, Math.round(h * k))];
+}
+
+function remap(src, g, w, h) {
+  const W = src.width, H = src.height, S = src.data;
+  const X = g.X.map(v => v * (W - 1)), Y = g.Y.map(v => v * (H - 1));
   const out = new ImageData(w, h), D = out.data;
   for (let oy = 0; oy < h; oy++) {
-    const gy = (0.006 + 0.988 * oy / (h - 1)) * (GH - 1), y0 = Math.min(gy | 0, GH - 2), fy = gy - y0;
+    const gy = (0.004 + 0.992 * oy / (h - 1)) * (GH - 1), y0 = Math.min(gy | 0, GH - 2), fy = gy - y0;
     for (let ox = 0; ox < w; ox++) {
-      const gx = (0.006 + 0.988 * ox / (w - 1)) * (GW - 1), x0 = Math.min(gx | 0, GW - 2), fx = gx - x0;
+      const gx = (0.004 + 0.992 * ox / (w - 1)) * (GW - 1), x0 = Math.min(gx | 0, GW - 2), fx = gx - x0;
       const i = y0 * GW + x0;
       const a = (1 - fx) * (1 - fy), b = fx * (1 - fy), c = (1 - fx) * fy, d = fx * fy;
       let px = X[i] * a + X[i + 1] * b + X[i + GW] * c + X[i + GW + 1] * d;
@@ -121,6 +222,56 @@ function remap(src, grid) {
     }
   }
   return out;
+}
+
+/* 남은 책상 조각 정리: 사진 테두리(책상)와 같은 색이 결과 가장자리에 붙어 있으면 종이색으로 채움 */
+function cleanEdges(img, src) {
+  const med = a => a.sort((x, y) => x - y)[a.length >> 1];
+  const tone = (d, i) => {
+    const l = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    return [l, (d[i] - d[i + 1]) / (l + 1), (d[i + 1] - d[i + 2]) / (l + 1)];
+  };
+  const stats = list => [0, 1, 2].map(c => med(list.map(t => t[c])));
+  const border = [], S = src.data, W = src.width, H = src.height;
+  for (let k = 0; k < 200; k++) {
+    const x = (k + .5) / 200 * W | 0, y = (k + .5) / 200 * H | 0;
+    for (const [px, py] of [[x, 2], [x, H - 3], [2, y], [W - 3, y]]) border.push(tone(S, (py * W + px) * 4));
+  }
+  const desk = stats(border);
+  const k = 600 / Math.max(img.width, img.height);
+  const w = Math.round(img.width * k), h = Math.round(img.height * k);
+  const d = resize(img, w, h).data;
+  const mid = [];
+  for (let y = h * .2 | 0; y < h * .8; y += 4) for (let x = w * .2 | 0; x < w * .8; x += 4) mid.push(tone(d, (y * w + x) * 4));
+  mid.sort((a, b) => b[0] - a[0]);
+  const paper = stats(mid.slice(0, mid.length >> 1));
+  const gap = (a, b) => Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
+  if (gap(desk, paper) < .12 && desk[0] > paper[0] * .6) return;   // 책상과 종이를 구분할 수 없으면 건드리지 않음
+  const like = i => {
+    const t = tone(d, i * 4);
+    const span = gap(desk, paper);
+    // 종이색과 섞인 경계 픽셀까지 포함
+    if (span > .2) return gap(t, paper) > .09 && gap(t, desk) < span * .7 && t[0] > desk[0] * .55 && t[0] < desk[0] * 1.45;
+    return gap(t, desk) < .14 && t[0] > desk[0] * .55 && t[0] < desk[0] * 1.45 && t[0] < paper[0] * .6;
+  };
+  // 얇은 조각만 지움: 안쪽 깊이 튀어나온 덩어리(손가락, 색 도형)는 건드리지 않음
+  const seen = new Uint8Array(w * h), mask = new Uint8Array(w * h);
+  const thin = Math.max(w, h) * .035;
+  const depth = i => { const x = i % w, y = i / w | 0; return Math.min(x, w - 1 - x, y, h - 1 - y); };
+  for (let start = 0; start < w * h; start++) {
+    if (seen[start] || depth(start) > 2 || !like(start)) continue;
+    const comp = [start];
+    let deep = 0;
+    seen[start] = 1;
+    for (let n = 0; n < comp.length; n++) {
+      const i = comp[n], x = i % w, y = i / w | 0;
+      deep = Math.max(deep, depth(i));
+      for (const j of [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, y > 0 ? i - w : -1, y < h - 1 ? i + w : -1])
+        if (j >= 0 && !seen[j] && like(j)) { seen[j] = 1; comp.push(j); }
+    }
+    if (deep <= thin) for (const i of comp) mask[i] = 1;
+  }
+  inpaint(img, dilate(mask, w, h, 5), w, h);
 }
 
 /* ---------- 2. 손가락 감지 (가장자리에 닿은 살색 덩어리) ---------- */
@@ -268,7 +419,7 @@ function boxBlur(src, w, h, r) {
   return o;
 }
 
-function whiten(img, strength, gray) {
+function whiten(img, bright, ink, gray) {
   const w = img.width, h = img.height, D = img.data;
   const k = 400 / Math.max(w, h);
   const sw = Math.max(1, Math.round(w * k)), sh = Math.max(1, Math.round(h * k));
@@ -279,9 +430,16 @@ function whiten(img, strength, gray) {
     // 닫힘 연산: 글자를 지우고 종이+그림자 밝기만 남김
     return boxBlur(slideMax(slideMax(p, sw, sh, 6, true), sw, sh, 6, false), sw, sh, 6);
   });
-  const white = 0.97 - strength * 0.17;  // 이 값보다 밝으면 흰색
-  const black = 0.05 + strength * 0.25;  // 이 값보다 어두우면 검정
-  const gain = 255 / (white - black);
+  // 사진·진한 색 영역이 하얗게 날아가지 않도록 배경 밝기에 하한을 둠
+  for (const B of bg) {
+    const level = Float32Array.from(B).sort()[B.length * 3 >> 2];
+    for (let i = 0; i < B.length; i++) B[i] = Math.max(B[i], level * 0.56, 40);
+  }
+  const white = 1.02 - bright * 0.14;   // 이 값보다 밝으면 흰색
+  const black = 0.06 + ink * 0.2;       // 이 값보다 어두우면 검정
+  const gamma = 1 + ink;                // 옅은 글자를 진하게
+  const tone = new Uint8ClampedArray(1501);
+  for (let i = 0; i <= 1500; i++) tone[i] = 255 * Math.pow(Math.max(0, Math.min(1, (i / 1000 - black) / (white - black))), gamma);
   for (let y = 0; y < h; y++) {
     const fy = Math.max(0, Math.min(sh - 1.001, (y + 0.5) * sh / h - 0.5)), y0 = fy | 0, v = fy - y0, y1 = Math.min(sh - 1, y0 + 1);
     for (let x = 0; x < w; x++) {
@@ -290,7 +448,7 @@ function whiten(img, strength, gray) {
       for (let c = 0; c < 3; c++) {
         const B = bg[c];
         const b = (B[y0 * sw + x0] * (1 - u) + B[y0 * sw + x1] * u) * (1 - v) + (B[y1 * sw + x0] * (1 - u) + B[y1 * sw + x1] * u) * v;
-        D[o + c] = (D[o + c] / Math.max(b, 40) - black) * gain;
+        D[o + c] = tone[Math.min(1500, D[o + c] / b * 1000 | 0)];
       }
       if (gray) D[o] = D[o + 1] = D[o + 2] = 0.299 * D[o] + 0.587 * D[o + 1] + 0.114 * D[o + 2];
     }
@@ -299,16 +457,20 @@ function whiten(img, strength, gray) {
 
 /* ---------- 메시지 ---------- */
 const jobs = {
-  async dewarp({ file, rotate, flatten }) {
-    let img = await decode(file, rotate);
-    let warning = '';
+  async dewarp({ file, rotate, flatten, trim, points }) {
+    const src = await decode(file, rotate);
+    let grid = identityGrid(), warning = '';
     if (flatten) {
-      try { img = await dewarp(img); }
-      catch (e) { warning = '펴기에 실패해 원본을 사용했어요: ' + e.message; }
+      try { grid = await predictGrid(src); }
+      catch (e) { warning = '펴기에 실패해 원본 모양을 사용했어요: ' + e.message; }
     }
-    return { base: await encode(img, 0.95), warning };
+    if (points) grid = fitOutline(grid, points);        // 직접 맞춘 모서리가 우선
+    else if (trim) grid = trimDesk(src, grid);
+    const img = flatten || points || trim ? remap(src, grid, ...sizeOf(src, grid)) : src;
+    if (trim) cleanEdges(img, src);
+    return { base: await encode(img, 0.95), warning, outline: outline(grid) };
   },
-  async render({ base, finger, mode, strength, edit, editW, editH }) {
+  async render({ base, finger, mode, bright, strength, edit, editW, editH }) {
     const img = await decode(base);
     const k = 600 / Math.max(img.width, img.height);
     const mw = editW || Math.round(img.width * k), mh = editH || Math.round(img.height * k);
@@ -317,8 +479,8 @@ const jobs = {
       if (edit[i] === 1) mask[i] = 1; else if (edit[i] === 2) mask[i] = 0;
     }
     inpaint(img, mask, mw, mh);
-    if (mode !== 'original') whiten(img, strength, mode === 'gray');
-    return { out: await encode(img, 0.88), width: img.width, height: img.height, mask, mw, mh };
+    if (mode !== 'original') whiten(img, bright, strength, mode === 'gray');
+    return { out: await encode(img, 0.9), width: img.width, height: img.height, mask, mw, mh };
   }
 };
 
