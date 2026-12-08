@@ -1,0 +1,203 @@
+const $ = id => document.getElementById(id);
+const worker = new Worker('worker.js');
+const waiting = new Map();
+let seq = 0;
+worker.onmessage = ({ data }) => {
+  const p = waiting.get(data.id);
+  waiting.delete(data.id);
+  data.error ? p.reject(new Error(data.error)) : p.resolve(data.result);
+};
+worker.onerror = e => {
+  for (const p of waiting.values()) p.reject(new Error(e.message || '처리 모듈을 불러오지 못했어요'));
+  waiting.clear();
+};
+const call = (type, args) => new Promise((resolve, reject) => {
+  const id = ++seq;
+  waiting.set(id, { resolve, reject });
+  worker.postMessage({ id, type, ...args });
+});
+
+const pages = [];
+let busy = false;
+
+const options = () => ({
+  flatten: $('flatten').checked,
+  finger: $('finger').checked,
+  mode: $('mode').value,
+  strength: Number($('strength').value)
+});
+const baseKey = (p, o) => `${p.rotate}|${o.flatten}`;
+const outKey = (p, o) => `${baseKey(p, o)}|${o.finger}|${o.mode}|${o.strength}|${p.version}`;
+const stale = (p, o = options()) => p.key !== outKey(p, o) && p.failed !== outKey(p, o);
+
+/* 바뀐 페이지만 한 장씩 다시 처리 */
+async function pump() {
+  if (busy) return;
+  busy = true;
+  for (;;) {
+    const o = options();
+    const p = pages.find(p => stale(p, o));
+    if (!p) break;
+    const key = outKey(p, o), bk = baseKey(p, o);
+    draw();
+    try {
+      if (p.baseKey !== bk) {
+        $('status').textContent = `${pages.indexOf(p) + 1}쪽 펴는 중… (처음 한 번은 모델을 불러와서 느려요)`;
+        const r = await call('dewarp', { file: p.file, rotate: p.rotate, flatten: o.flatten });
+        p.base = r.base; p.baseKey = bk; p.warning = r.warning;
+        p.edit = null;  // 모양이 바뀌면 손으로 칠한 위치는 무효
+      }
+      $('status').textContent = `${pages.indexOf(p) + 1}쪽 다듬는 중…`;
+      const r = await call('render', { base: p.base, ...o, edit: p.edit, editW: p.edit && p.mw, editH: p.edit && p.mh });
+      if (p.url) URL.revokeObjectURL(p.url);
+      Object.assign(p, { out: r.out, url: URL.createObjectURL(r.out), width: r.width, height: r.height, mask: r.mask, mw: r.mw, mh: r.mh, key, failed: null });
+    } catch (e) {
+      p.failed = key;
+      p.warning = '처리 실패: ' + e.message;
+    }
+  }
+  busy = false;
+  draw();
+}
+
+function draw() {
+  const box = $('pages');
+  box.textContent = '';
+  const o = options();
+  pages.forEach((p, i) => {
+    const el = document.createElement('div');
+    el.className = 'page';
+    const done = p.key === outKey(p, o);
+    el.innerHTML = `<div class="thumb"></div>
+      <div class="row"><span class="num">${i + 1}쪽</span>
+        <button data-a="up" title="앞으로">←</button><button data-a="down" title="뒤로">→</button>
+        <button data-a="rotate" title="90도 회전">⟳</button>
+        <button data-a="edit">지우개</button><button data-a="del" title="삭제">✕</button></div>
+      <div class="warn"></div>`;
+    const t = el.querySelector('.thumb');
+    if (done) {
+      const img = new Image();
+      img.src = p.url; img.alt = `${i + 1}쪽 결과`;
+      t.append(img);
+    } else t.textContent = p.failed === outKey(p, o) ? '처리하지 못했어요' : '처리 중…';
+    el.querySelector('.warn').textContent = p.warning || '';
+    el.querySelector('[data-a=edit]').disabled = !done || busy;
+    el.onclick = e => {
+      const a = e.target.dataset.a;
+      if (!a) return;
+      const j = a === 'up' ? i - 1 : a === 'down' ? i + 1 : -1;
+      if (j >= 0 && j < pages.length) [pages[i], pages[j]] = [pages[j], pages[i]];
+      if (a === 'rotate') p.rotate = (p.rotate + 90) % 360;
+      if (a === 'del') { URL.revokeObjectURL(p.url); pages.splice(i, 1); }
+      if (a === 'edit') return openEditor(p);
+      draw(); pump();
+    };
+    box.append(el);
+  });
+  $('empty').hidden = pages.length > 0;
+  const ready = pages.filter(p => p.key === outKey(p, o)).length;
+  $('save').disabled = !pages.length || ready !== pages.length;
+  if (!busy) $('status').textContent = pages.length ? `${ready}/${pages.length}쪽 준비됨` : '';
+}
+
+function add(list) {
+  for (const file of list) pages.push({ file, rotate: 0, version: 0 });
+  draw(); pump();
+}
+for (const id of ['cam', 'files']) $(id).onchange = e => { add([...e.target.files]); e.target.value = ''; };
+for (const id of ['flatten', 'finger', 'mode', 'strength']) $(id).onchange = () => { draw(); pump(); };
+
+/* ---------- 지우개 편집 ---------- */
+const cv = $('canvas'), g = cv.getContext('2d');
+let ed = null;
+
+async function openEditor(p) {
+  const bmp = await createImageBitmap(p.base);
+  cv.width = bmp.width; cv.height = bmp.height;
+  const layer = document.createElement('canvas');
+  layer.width = p.mw; layer.height = p.mh;
+  ed = { p, bmp, layer, edit: p.edit ? p.edit.slice() : new Uint8Array(p.mw * p.mh), mask: p.mask.slice(), brush: 1 };
+  setBrush(1);
+  paint();
+  $('editor').showModal();
+}
+function paint() {
+  const { bmp, layer, mask, edit } = ed;
+  const lg = layer.getContext('2d');
+  const d = lg.createImageData(layer.width, layer.height);
+  for (let i = 0; i < mask.length; i++) {
+    if (edit[i] === 2 || !(mask[i] || edit[i] === 1)) continue;
+    d.data.set([230, 30, 40, 130], i * 4);
+  }
+  lg.putImageData(d, 0, 0);
+  g.drawImage(bmp, 0, 0);
+  g.drawImage(layer, 0, 0, cv.width, cv.height);
+}
+function stroke(e) {
+  const r = cv.getBoundingClientRect(), { p, edit } = ed;
+  const x = (e.clientX - r.left) / r.width * p.mw, y = (e.clientY - r.top) / r.height * p.mh;
+  const rad = Number($('size').value) / 2 * p.mw / r.width;
+  const dot = (x, y) => {
+    for (let j = Math.max(0, Math.floor(y - rad)); j < Math.min(p.mh, y + rad + 1); j++)
+      for (let i = Math.max(0, Math.floor(x - rad)); i < Math.min(p.mw, x + rad + 1); i++)
+        if ((i - x) ** 2 + (j - y) ** 2 <= rad * rad) edit[j * p.mw + i] = ed.brush;
+  };
+  const [px, py] = e.type === 'pointermove' && ed.last ? ed.last : [x, y];
+  const steps = Math.max(1, Math.ceil(Math.hypot(x - px, y - py) / Math.max(1, rad / 2)));
+  for (let s = 1; s <= steps; s++) dot(px + (x - px) * s / steps, py + (y - py) * s / steps);
+  ed.last = [x, y];
+  paint();
+}
+cv.onpointerdown = e => { cv.setPointerCapture(e.pointerId); stroke(e); };
+cv.onpointermove = e => { if (e.buttons) stroke(e); };
+function setBrush(v) {
+  ed.brush = v;
+  $('bAdd').classList.toggle('on', v === 1);
+  $('bKeep').classList.toggle('on', v === 2);
+}
+$('bAdd').onclick = () => setBrush(1);
+$('bKeep').onclick = () => setBrush(2);
+$('bReset').onclick = () => { ed.edit.fill(0); paint(); };
+$('bCancel').onclick = () => $('editor').close();
+$('bApply').onclick = () => {
+  ed.p.edit = ed.edit; ed.p.version++;
+  $('editor').close(); draw(); pump();
+};
+
+/* ---------- PDF ---------- */
+$('save').onclick = async () => {
+  const { jsPDF } = window.jspdf;
+  const a4 = $('paper').value === 'a4';
+  let pdf;
+  for (const p of pages) {
+    const w = a4 ? (p.width > p.height ? 297 : 210) : 210;
+    const h = a4 ? (p.width > p.height ? 210 : 297) : 210 * p.height / p.width;
+    const format = [w, h], dir = w > h ? 'l' : 'p';
+    if (!pdf) pdf = new jsPDF({ unit: 'mm', format, orientation: dir });
+    else pdf.addPage(format, dir);
+    const k = Math.min(w / p.width, h / p.height);
+    const iw = p.width * k, ih = p.height * k;
+    pdf.addImage(new Uint8Array(await p.out.arrayBuffer()), 'JPEG', (w - iw) / 2, (h - ih) / 2, iw, ih);
+  }
+  const d = new Date(), z = n => String(n).padStart(2, '0');
+  pdf.save(`스캔_${d.getFullYear()}${z(d.getMonth() + 1)}${z(d.getDate())}_${z(d.getHours())}${z(d.getMinutes())}.pdf`);
+};
+
+if ('serviceWorker' in navigator) {
+  const note = $('offline');
+  note.textContent = '오프라인용 파일 저장 중… (약 32MB)';
+  navigator.serviceWorker.register('sw.js')
+    .then(reg => {
+      const w = reg.installing;
+      if (w) w.addEventListener('statechange', () => {
+        if (w.state === 'redundant' && !reg.active) note.textContent = '오프라인 저장 실패 — 인터넷 연결 후 새로고침해 주세요';
+      });
+      return navigator.serviceWorker.ready;
+    })
+    .then(() => {
+      note.textContent = '✓ 오프라인 준비 완료';
+      navigator.storage?.persist?.();
+    })
+    .catch(() => { note.textContent = '이 주소에서는 오프라인 저장을 쓸 수 없어요'; });
+}
+draw();
