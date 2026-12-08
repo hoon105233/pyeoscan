@@ -261,6 +261,13 @@ $('save').onclick = async () => {
 };
 
 if ('serviceWorker' in navigator) {
+  // 새 버전이 설치되면, 올린 사진이 없을 때는 바로 새로고침해 예전 코드가 남지 않게 함
+  const had = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!had) return;
+    if (!pages.length) location.reload();
+    else $('status').textContent = '새 버전이 준비됐어요. PDF를 저장한 뒤 새로고침해 주세요.';
+  });
   const note = $('offline');
   note.textContent = '오프라인용 파일 저장 중… (약 32MB)';
   navigator.serviceWorker.register('sw.js')
