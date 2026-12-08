@@ -1,4 +1,5 @@
 onnxruntime-web - MIT (Microsoft)
 jsPDF - MIT
+models/page.onnx (종이 위치 찾기) - 합성 이미지로 직접 학습한 모델
 UVDoc 문서 펴기 모델 - MIT, Copyright (c) 2023 Tanguy MAGNE  https://github.com/tanguymagne/UVDoc
   models/uvdoc.onnx 는 PyPI 패키지 docuwarp 1.0.2 에 포함된 ONNX 변환본 (패키지 자체에는 별도 라이선스 표기 없음)

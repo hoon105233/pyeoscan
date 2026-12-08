@@ -1,9 +1,9 @@
 /* 오프라인 지원: 처음 방문할 때 전부 저장해 두고, 이후에는 저장본을 사용 */
-const CACHE = 'pyeoscan-v2';   // 파일을 고치면 v2, v3… 으로 올려야 새 버전이 적용됨
+const CACHE = 'pyeoscan-v3';   // 파일을 고치면 v2, v3… 으로 올려야 새 버전이 적용됨
 const FILES = [
   './', 'index.html', 'app.js', 'worker.js', 'manifest.json', 'icon-192.png', 'icon-512.png',
   'vendor/jspdf.umd.min.js', 'vendor/ort.wasm.min.js', 'vendor/ort-wasm-simd-threaded.mjs',
-  'vendor/ort-wasm-simd-threaded.wasm', 'models/uvdoc.onnx'
+  'vendor/ort-wasm-simd-threaded.wasm', 'models/uvdoc.onnx', 'models/page.onnx'
 ];
 self.addEventListener('install', e => e.waitUntil(
   caches.open(CACHE)

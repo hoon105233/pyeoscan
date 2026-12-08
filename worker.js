@@ -65,9 +65,75 @@ function resize(img, w, h) {
 /* ---------- 1. 페이지 펴기 ---------- */
 const IW = 488, IH = 712, GW = 31, GH = 45;
 
-async function predictGrid(src) {
+let finder = null;
+const getFinder = () => {
+  if (!finder) {
+    finder = ort.InferenceSession.create('./models/page.onnx', { executionProviders: ['wasm'] });
+    finder.catch(() => { finder = null; });
+  }
+  return finder;
+};
+
+const FW = 128, FH = 192, MW = FW / 4, MH = FH / 4;
+
+/* 확률 지도에서 가장 큰 덩어리의 범위 */
+function largestBox(p, t) {
+  const seen = new Uint8Array(MW * MH);
+  let best = [];
+  for (let start = 0; start < MW * MH; start++) {
+    if (seen[start] || p[start] <= t) continue;
+    const comp = [start];
+    seen[start] = 1;
+    for (let n = 0; n < comp.length; n++) {
+      const i = comp[n], x = i % MW, y = i / MW | 0;
+      for (const j of [x > 0 ? i - 1 : -1, x < MW - 1 ? i + 1 : -1, y > 0 ? i - MW : -1, y < MH - 1 ? i + MW : -1])
+        if (j >= 0 && !seen[j] && p[j] > t) { seen[j] = 1; comp.push(j); }
+    }
+    if (comp.length > best.length) best = comp;
+  }
+  if (best.length < MW * MH * .12) return null;
+  const xs = best.map(i => i % MW), ys = best.map(i => i / MW | 0);
+  return [Math.min(...xs) / MW, Math.min(...ys) / MH, (Math.max(...xs) + 1) / MW, (Math.max(...ys) + 1) / MH];
+}
+
+/* 종이가 있는 범위 [x0, y0, x1, y1] (0~1). 못 찾으면 사진 전체.
+   원본·좌우·상하·180도 뒤집은 4번의 결과를 합쳐 그림자에 덜 흔들리게 함 */
+async function findPage(src) {
+  const s = await getFinder();
+  const small = resize(src, FW, FH).data;
+  const mean = new Float32Array(MW * MH);
+  let turned;
+  for (const [fx, fy] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+    const input = new Float32Array(3 * FW * FH);
+    for (let y = 0; y < FH; y++) for (let x = 0; x < FW; x++) {
+      const i = ((fy ? FH - 1 - y : y) * FW + (fx ? FW - 1 - x : x)) * 4;
+      for (let c = 0; c < 3; c++) input[c * FW * FH + y * FW + x] = small[i + c] / 255;
+    }
+    const out = (await s.run({ image: new ort.Tensor('float32', input, [1, 3, FH, FW]) })).mask.data;
+    const p = new Float32Array(MW * MH);
+    for (let y = 0; y < MH; y++) for (let x = 0; x < MW; x++)
+      p[(fy ? MH - 1 - y : y) * MW + (fx ? MW - 1 - x : x)] = 1 / (1 + Math.exp(-out[y * MW + x]));
+    for (let i = 0; i < p.length; i++) mean[i] += p[i] / 4;
+    if (fx && fy) turned = p;
+  }
+  const box = largestBox(mean, .35), extra = largestBox(turned, .5);
+  if (!box) return [0, 0, 1, 1];
+  if (extra) { box[0] = Math.min(box[0], extra[0]); box[2] = Math.max(box[2], extra[2]); }  // 옆단이 잘리지 않게
+  return box;
+}
+
+/* box 범위(여백 5% 포함)만 잘라 펴기 모델에 넣고, 좌표는 원본 기준으로 돌려줌 */
+async function predictGrid(src, box) {
   const s = await getSession();
-  const small = resize(src, IW, IH).data;
+  const mx = (box[2] - box[0]) * .05, my = (box[3] - box[1]) * .05;
+  const x0 = Math.max(0, box[0] - mx), y0 = Math.max(0, box[1] - my);
+  const cw = Math.min(1, box[2] + mx) - x0, ch = Math.min(1, box[3] + my) - y0;
+  const [full, fg] = ctxOf(src.width, src.height);
+  fg.putImageData(src, 0, 0);
+  const [, cg] = ctxOf(IW, IH);
+  cg.imageSmoothingQuality = 'high';
+  cg.drawImage(full, x0 * src.width, y0 * src.height, cw * src.width, ch * src.height, 0, 0, IW, IH);
+  const small = cg.getImageData(0, 0, IW, IH).data;
   const n = IW * IH;
   const data = new Uint16Array(3 * n);
   const lut = new Uint16Array(256);
@@ -82,8 +148,8 @@ async function predictGrid(src) {
   const half = t.type === 'float16' && raw instanceof Uint16Array;
   const N = GW * GH, X = new Float32Array(N), Y = new Float32Array(N);
   for (let i = 0; i < N; i++) {
-    X[i] = ((half ? fromHalf(raw[i]) : raw[i]) + 1) / 2;
-    Y[i] = ((half ? fromHalf(raw[N + i]) : raw[N + i]) + 1) / 2;
+    X[i] = x0 + ((half ? fromHalf(raw[i]) : raw[i]) + 1) / 2 * cw;
+    Y[i] = y0 + ((half ? fromHalf(raw[N + i]) : raw[N + i]) + 1) / 2 * ch;
   }
   return { X, Y };   // 원본 사진 기준 0~1 좌표
 }
@@ -130,64 +196,6 @@ function fitOutline(g, target) {
   return out;
 }
 
-/* 펼친 결과의 가장자리에 남은 책상색을 찾아 격자를 안쪽으로 당김 */
-function trimDesk(src, g) {
-  const w = 240, h = 340;
-  const d = remap(src, g, w, h).data;
-  const lum = i => 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-  const centre = [];
-  for (let y = h * .15 | 0; y < h * .85; y += 3) for (let x = w * .15 | 0; x < w * .85; x += 3) centre.push((y * w + x) * 4);
-  centre.sort((a, b) => lum(b) - lum(a));
-  const paper = centre.slice(0, centre.length >> 1);
-  const med = f => paper.map(f).sort((a, b) => a - b)[paper.length >> 1];
-  const pl = med(lum), prg = med(i => (d[i] - d[i + 1]) / (lum(i) + 1)), pgb = med(i => (d[i + 1] - d[i + 2]) / (lum(i) + 1));
-  const isDesk = (x, y) => {
-    const i = (y * w + x) * 4, l = lum(i);
-    return l < pl * .45 || Math.abs((d[i] - d[i + 1]) / (l + 1) - prg) + Math.abs((d[i + 1] - d[i + 2]) / (l + 1) - pgb) > .13;
-  };
-  // 한쪽 변: 가장자리부터 안으로 들어가며 책상색이 끝나는 깊이(0~1)
-  function side(count, len, get) {
-    const depth = [];
-    for (let k = 0; k < count; k++) {
-      let last = 0, gap = 0;
-      for (let t = 0; t < len * .22; t++) {
-        if (get(k, t)) { last = t + 1; gap = 0; }
-        else if (++gap > len * .035) break;
-      }
-      depth.push(last / len);
-    }
-    if (depth.filter(v => v > .008).length < count * .3) return () => 0;
-    // 튀는 값(손가락 등)을 걸러 가며 2차 곡선 맞춤
-    let use = depth.map((_, k) => k), c = [0, 0, 0];
-    for (let pass = 0; pass < 3; pass++) {
-      const M = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]];
-      for (const k of use) {
-        const t = k / (count - 1), r = [1, t, t * t];
-        for (let a = 0; a < 3; a++) { for (let b = 0; b < 3; b++) M[a][b] += r[a] * r[b]; M[a][3] += r[a] * depth[k]; }
-      }
-      for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) if (a !== b) {
-        const f = M[b][a] / M[a][a];
-        for (let n = a; n < 4; n++) M[b][n] -= f * M[a][n];
-      }
-      c = [0, 1, 2].map(a => M[a][3] / M[a][a]);
-      const err = k => { const t = k / (count - 1); return depth[k] - (c[0] + c[1] * t + c[2] * t * t); };
-      const next = depth.map((_, k) => k).filter(k => Math.abs(err(k)) < .025);
-      if (next.length < count * .3) break;
-      use = next;
-    }
-    return t => { const v = c[0] + c[1] * t + c[2] * t * t; return v > .004 ? Math.min(.22, v + .006) : 0; };
-  }
-  const top = side(w, h, (x, t) => isDesk(x, t)), bottom = side(w, h, (x, t) => isDesk(x, h - 1 - t));
-  const left = side(h, w, (y, t) => isDesk(t, y)), right = side(h, w, (y, t) => isDesk(w - 1 - t, y));
-  const out = { X: new Float32Array(GW * GH), Y: new Float32Array(GW * GH) };
-  for (let j = 0; j < GH; j++) for (let i = 0; i < GW; i++) {
-    const u = i / (GW - 1), v = j / (GH - 1);
-    const [x, y] = at(g, left(v) + u * (1 - left(v) - right(v)), top(u) + v * (1 - top(u) - bottom(u)));
-    out.X[j * GW + i] = x; out.Y[j * GW + i] = y;
-  }
-  return out;
-}
-
 /* 격자의 실제 길이로 펼친 종이의 크기 추정 */
 function sizeOf(src, g) {
   const W = src.width, H = src.height;
@@ -222,56 +230,6 @@ function remap(src, g, w, h) {
     }
   }
   return out;
-}
-
-/* 남은 책상 조각 정리: 사진 테두리(책상)와 같은 색이 결과 가장자리에 붙어 있으면 종이색으로 채움 */
-function cleanEdges(img, src) {
-  const med = a => a.sort((x, y) => x - y)[a.length >> 1];
-  const tone = (d, i) => {
-    const l = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-    return [l, (d[i] - d[i + 1]) / (l + 1), (d[i + 1] - d[i + 2]) / (l + 1)];
-  };
-  const stats = list => [0, 1, 2].map(c => med(list.map(t => t[c])));
-  const border = [], S = src.data, W = src.width, H = src.height;
-  for (let k = 0; k < 200; k++) {
-    const x = (k + .5) / 200 * W | 0, y = (k + .5) / 200 * H | 0;
-    for (const [px, py] of [[x, 2], [x, H - 3], [2, y], [W - 3, y]]) border.push(tone(S, (py * W + px) * 4));
-  }
-  const desk = stats(border);
-  const k = 600 / Math.max(img.width, img.height);
-  const w = Math.round(img.width * k), h = Math.round(img.height * k);
-  const d = resize(img, w, h).data;
-  const mid = [];
-  for (let y = h * .2 | 0; y < h * .8; y += 4) for (let x = w * .2 | 0; x < w * .8; x += 4) mid.push(tone(d, (y * w + x) * 4));
-  mid.sort((a, b) => b[0] - a[0]);
-  const paper = stats(mid.slice(0, mid.length >> 1));
-  const gap = (a, b) => Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
-  if (gap(desk, paper) < .12 && desk[0] > paper[0] * .6) return;   // 책상과 종이를 구분할 수 없으면 건드리지 않음
-  const like = i => {
-    const t = tone(d, i * 4);
-    const span = gap(desk, paper);
-    // 종이색과 섞인 경계 픽셀까지 포함
-    if (span > .2) return gap(t, paper) > .09 && gap(t, desk) < span * .7 && t[0] > desk[0] * .55 && t[0] < desk[0] * 1.45;
-    return gap(t, desk) < .14 && t[0] > desk[0] * .55 && t[0] < desk[0] * 1.45 && t[0] < paper[0] * .6;
-  };
-  // 얇은 조각만 지움: 안쪽 깊이 튀어나온 덩어리(손가락, 색 도형)는 건드리지 않음
-  const seen = new Uint8Array(w * h), mask = new Uint8Array(w * h);
-  const thin = Math.max(w, h) * .035;
-  const depth = i => { const x = i % w, y = i / w | 0; return Math.min(x, w - 1 - x, y, h - 1 - y); };
-  for (let start = 0; start < w * h; start++) {
-    if (seen[start] || depth(start) > 2 || !like(start)) continue;
-    const comp = [start];
-    let deep = 0;
-    seen[start] = 1;
-    for (let n = 0; n < comp.length; n++) {
-      const i = comp[n], x = i % w, y = i / w | 0;
-      deep = Math.max(deep, depth(i));
-      for (const j of [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, y > 0 ? i - w : -1, y < h - 1 ? i + w : -1])
-        if (j >= 0 && !seen[j] && like(j)) { seen[j] = 1; comp.push(j); }
-    }
-    if (deep <= thin) for (const i of comp) mask[i] = 1;
-  }
-  inpaint(img, dilate(mask, w, h, 5), w, h);
 }
 
 /* ---------- 2. 손가락 감지 (가장자리에 닿은 살색 덩어리) ---------- */
@@ -388,7 +346,30 @@ function inpaint(img, mask, mw, mh) {
   for (let i = 0; i < w * h; i++) if (M[i]) for (let k = 0; k < 3; k++) D[i * 4 + k] = R[i * 3 + k];
 }
 
-/* ---------- 3. 배경 흰색 ---------- */
+/* ---------- 3. 배경 흰색 (조명만 보정하고 색은 유지) ---------- */
+function solve(A, b) {
+  const n = b.length, M = A.map((r, i) => [...r, b[i]]);
+  for (let a = 0; a < n; a++) for (let r = 0; r < n; r++) if (r !== a) {
+    const f = M[r][a] / (M[a][a] || 1e-9);
+    for (let k = a; k <= n; k++) M[r][k] -= f * M[a][k];
+  }
+  return M.map((r, i) => r[n] / (r[i] || 1e-9));
+}
+function boxMean(src, w, h, r) {
+  const t = new Float32Array(w * h), o = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let s = 0;
+    for (let k = -r; k <= r; k++) s += src[y * w + Math.max(0, Math.min(w - 1, x + k))];
+    t[y * w + x] = s / (2 * r + 1);
+  }
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let s = 0;
+    for (let k = -r; k <= r; k++) s += t[Math.max(0, Math.min(h - 1, y + k)) * w + x];
+    o[y * w + x] = s / (2 * r + 1);
+  }
+  return o;
+}
+
 function slideMax(src, w, h, r, pickMax) {
   const t = new Float32Array(w * h), o = new Float32Array(w * h);
   const better = pickMax ? Math.max : Math.min;
@@ -404,70 +385,148 @@ function slideMax(src, w, h, r, pickMax) {
   }
   return o;
 }
-function boxBlur(src, w, h, r) {
-  const t = new Float32Array(w * h), o = new Float32Array(w * h);
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    let s = 0, c = 0;
-    for (let k = Math.max(0, x - r); k <= Math.min(w - 1, x + r); k++) { s += src[y * w + k]; c++; }
-    t[y * w + x] = s / c;
+
+/* 종이 자체의 밝기 지도와 종이 색 추정 */
+function lighting(img) {
+  const k = 200 / Math.max(img.width, img.height);
+  const w = Math.max(8, Math.round(img.width * k)), h = Math.max(8, Math.round(img.height * k));
+  const d = resize(img, w, h).data, n = w * h;
+  const L = new Float32Array(n), C1 = new Float32Array(n), C2 = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    L[i] = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2];
+    C1[i] = (d[i * 4] - d[i * 4 + 1]) / (L[i] + 1);
+    C2[i] = (d[i * 4 + 1] - d[i * 4 + 2]) / (L[i] + 1);
   }
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    let s = 0, c = 0;
-    for (let k = Math.max(0, y - r); k <= Math.min(h - 1, y + r); k++) { s += t[k * w + x]; c++; }
-    o[y * w + x] = s / c;
+  const bright = [...Array(n).keys()].sort((a, b) => L[b] - L[a]).slice(0, n >> 1);
+  const med = a => bright.map(i => a[i]).sort((x, y) => x - y)[bright.length >> 1];
+  const c1 = med(C1), c2 = med(C2);
+  const neutral = i => Math.abs(C1[i] - c1) + Math.abs(C2[i] - c2) < .09;
+  const terms = (x, y) => { const u = x / w - .5, v = y / h - .5; return [1, u, v, u * u, u * v, v * v]; };
+  // 2차 곡면을 밝은 쪽에 맞춤 (글자·그림은 곡면보다 어두우므로 영향이 작아짐)
+  let coef = null;
+  for (let pass = 0; pass < 8; pass++) {
+    const A = Array.from({ length: 6 }, () => new Array(6).fill(0)), b = new Array(6).fill(0);
+    for (let y = 0; y < h; y += 2) for (let x = 0; x < w; x += 2) {
+      const i = y * w + x;
+      if (!neutral(i)) continue;
+      const t = terms(x, y);
+      let wt = 1;
+      if (coef) {
+        const e = L[i] / t.reduce((s, v, j) => s + v * coef[j], 0);
+        wt = e < .85 ? .005 : e < .97 ? .08 : e > 1.15 ? .1 : 1;
+      }
+      for (let p = 0; p < 6; p++) { b[p] += wt * t[p] * L[i]; for (let q = 0; q < 6; q++) A[p][q] += wt * t[p] * t[q]; }
+    }
+    for (let p = 0; p < 6; p++) A[p][p] += p ? .5 : 1e-6;
+    coef = solve(A, b);
   }
-  return o;
+  const level = med(L);
+  const surface = new Float32Array(n);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const v = terms(x, y).reduce((s, t, j) => s + t * coef[j], 0);
+    surface[y * w + x] = Math.max(level * .6, Math.min(level * 1.3, v));
+  }
+  // 흰 종이 위의 그림자: 확실한 종이에서 시작해, 밝기가 서서히 변하는 곳으로만 번져 나감
+  // (그림처럼 경계가 뚜렷한 곳은 넘어가지 않으므로 색·그림이 보존됨)
+  const near = slideMax(slideMax(L, w, h, 3, true), w, h, 3, false);     // 글자를 지운 밝기
+  const paper = new Uint8Array(n), queue = [];
+  for (let i = 0; i < n; i++) {
+    const e = near[i] / surface[i];
+    if (neutral(i) && e > .9 && e < 1.15) { paper[i] = 1; queue.push(i); }
+  }
+  for (let q = 0; q < queue.length; q++) {
+    const i = queue[q], x = i % w, y = i / w | 0;
+    for (const j of [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, y > 0 ? i - w : -1, y < h - 1 ? i + w : -1]) {
+      if (j < 0 || paper[j]) continue;
+      if (Math.abs(C1[j] - c1) + Math.abs(C2[j] - c2) < .13 && near[j] > surface[j] * .45 && Math.abs(near[j] - near[i]) < near[i] * .065) {
+        paper[j] = 1;
+        queue.push(j);
+      }
+    }
+  }
+  // 색 영역 안쪽은 주변 종이의 보정값을 매끄럽게 이어 받음 (네모난 얼룩 방지)
+  const num = new Float32Array(n), den = new Float32Array(n);
+  for (let i = 0; i < n; i++) if (paper[i]) { num[i] = near[i] / surface[i]; den[i] = 1; }
+  const wn = boxMean(num, w, h, 20), wd = boxMean(den, w, h, 20);
+  const field = new Float32Array(n);
+  for (let i = 0; i < n; i++) field[i] = paper[i] ? num[i] : wd[i] > .01 ? wn[i] / wd[i] : 1;
+  for (let it = 0; it < 300; it++) for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x;
+    if (paper[i]) continue;
+    const avg = (field[x > 0 ? i - 1 : i] + field[x < w - 1 ? i + 1 : i] + field[y > 0 ? i - w : i] + field[y < h - 1 ? i + w : i]) / 4;
+    field[i] += 1.7 * (avg - field[i]);
+  }
+  const smooth = boxMean(field, w, h, 2);
+  for (let i = 0; i < n; i++) surface[i] *= smooth[i];
+  const tint = [0, 1, 2].map(c => med(Float32Array.from({ length: n }, (_, i) => d[i * 4 + c] / (L[i] + 1))));
+  return { surface, w, h, tint };
+}
+
+/* 흐릿한 얇은 글씨를 또렷하게 (언샤프 마스크) */
+function sharpen(img, amount) {
+  const W = img.width, H = img.height, D = img.data;
+  const L = new Float32Array(W * H);
+  for (let i = 0; i < L.length; i++) L[i] = 0.299 * D[i * 4] + 0.587 * D[i * 4 + 1] + 0.114 * D[i * 4 + 2];
+  const B = boxMean(L, W, H, 2);
+  for (let i = 0; i < L.length; i++) {
+    const d = (L[i] - B[i]) * amount;
+    D[i * 4] += d; D[i * 4 + 1] += d; D[i * 4 + 2] += d;
+  }
 }
 
 function whiten(img, bright, ink, gray) {
-  const w = img.width, h = img.height, D = img.data;
-  const k = 400 / Math.max(w, h);
-  const sw = Math.max(1, Math.round(w * k)), sh = Math.max(1, Math.round(h * k));
-  const small = resize(img, sw, sh).data;
-  const bg = [0, 1, 2].map(c => {
-    const p = new Float32Array(sw * sh);
-    for (let i = 0; i < sw * sh; i++) p[i] = small[i * 4 + c];
-    // 닫힘 연산: 글자를 지우고 종이+그림자 밝기만 남김
-    return boxBlur(slideMax(slideMax(p, sw, sh, 6, true), sw, sh, 6, false), sw, sh, 6);
-  });
-  // 사진·진한 색 영역이 하얗게 날아가지 않도록 배경 밝기에 하한을 둠
-  for (const B of bg) {
-    const level = Float32Array.from(B).sort()[B.length * 3 >> 2];
-    for (let i = 0; i < B.length; i++) B[i] = Math.max(B[i], level * 0.56, 40);
-  }
-  const white = 1.02 - bright * 0.14;   // 이 값보다 밝으면 흰색
-  const black = 0.06 + ink * 0.2;       // 이 값보다 어두우면 검정
-  const gamma = 1 + ink;                // 옅은 글자를 진하게
-  const tone = new Uint8ClampedArray(1501);
-  for (let i = 0; i <= 1500; i++) tone[i] = 255 * Math.pow(Math.max(0, Math.min(1, (i / 1000 - black) / (white - black))), gamma);
-  for (let y = 0; y < h; y++) {
-    const fy = Math.max(0, Math.min(sh - 1.001, (y + 0.5) * sh / h - 0.5)), y0 = fy | 0, v = fy - y0, y1 = Math.min(sh - 1, y0 + 1);
-    for (let x = 0; x < w; x++) {
-      const fx = Math.max(0, Math.min(sw - 1.001, (x + 0.5) * sw / w - 0.5)), x0 = fx | 0, u = fx - x0, x1 = Math.min(sw - 1, x0 + 1);
-      const o = (y * w + x) * 4;
-      for (let c = 0; c < 3; c++) {
-        const B = bg[c];
-        const b = (B[y0 * sw + x0] * (1 - u) + B[y0 * sw + x1] * u) * (1 - v) + (B[y1 * sw + x0] * (1 - u) + B[y1 * sw + x1] * u) * v;
-        D[o + c] = tone[Math.min(1500, D[o + c] / b * 1000 | 0)];
+  const W = img.width, H = img.height, D = img.data;
+  const { surface: S, w, h, tint } = lighting(img);
+  const white = 1.02 - bright * 0.16;    // 이 값보다 밝으면 흰색
+  const black = 0.03 + ink * 0.22;       // 이 값보다 어두우면 검정
+  const gamma = 1 + ink * 0.6;
+  const tone = new Float32Array(1601);
+  for (let i = 0; i <= 1600; i++) tone[i] = 255 * Math.pow(Math.max(0, Math.min(1, (i / 1000 - black) / (white - black))), gamma);
+  // 조명 때문에 생긴 색 끼를 절반 이상 제거
+  const wb = tint.map(t => Math.pow(1 / Math.max(.7, Math.min(1.3, t)), .8));
+  for (let y = 0; y < H; y++) {
+    const fy = Math.max(0, Math.min(h - 1.001, (y + .5) * h / H - .5)), y0 = fy | 0, v = fy - y0;
+    for (let x = 0; x < W; x++) {
+      const fx = Math.max(0, Math.min(w - 1.001, (x + .5) * w / W - .5)), x0 = fx | 0, u = fx - x0;
+      const i = y0 * w + x0;
+      const light = (S[i] * (1 - u) + S[i + 1] * u) * (1 - v) + (S[i + w] * (1 - u) + S[i + w + 1] * u) * v;
+      const o = (y * W + x) * 4;
+      const r = D[o] * wb[0] / light, g = D[o + 1] * wb[1] / light, b = D[o + 2] * wb[2] / light;
+      const l = 0.299 * r + 0.587 * g + 0.114 * b;
+      const t = tone[Math.min(1600, l * 1000 | 0)];
+      if (gray) { D[o] = D[o + 1] = D[o + 2] = t; continue; }
+      const k = t / (l + 1e-4);
+      // 색은 비율을 유지하되 살짝 진하게. 흰 종이의 옅은 색 얼룩은 흰색으로
+      let sat = 1.12;
+      if (t > 200) {
+        const chroma = (Math.max(r, g, b) - Math.min(r, g, b)) * k;
+        if (chroma < 26) sat *= Math.max(0, (chroma - 10) / 16);
       }
-      if (gray) D[o] = D[o + 1] = D[o + 2] = 0.299 * D[o] + 0.587 * D[o + 1] + 0.114 * D[o + 2];
+      D[o] = t + (r * k - t) * sat;
+      D[o + 1] = t + (g * k - t) * sat;
+      D[o + 2] = t + (b * k - t) * sat;
     }
   }
+  sharpen(img, .3 + ink);
 }
 
 /* ---------- 메시지 ---------- */
 const jobs = {
-  async dewarp({ file, rotate, flatten, trim, points }) {
+  async dewarp({ file, rotate, flatten, points }) {
     const src = await decode(file, rotate);
     let grid = identityGrid(), warning = '';
     if (flatten) {
-      try { grid = await predictGrid(src); }
-      catch (e) { warning = '펴기에 실패해 원본 모양을 사용했어요: ' + e.message; }
+      try {
+        let box;
+        if (points) {
+          const xs = points.map(p => p[0]), ys = points.map(p => p[1]);
+          box = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+        } else box = await findPage(src);
+        grid = await predictGrid(src, box);
+      } catch (e) { warning = '펴기에 실패해 원본 모양을 사용했어요: ' + e.message; }
     }
     if (points) grid = fitOutline(grid, points);        // 직접 맞춘 모서리가 우선
-    else if (trim) grid = trimDesk(src, grid);
-    const img = flatten || points || trim ? remap(src, grid, ...sizeOf(src, grid)) : src;
-    if (trim) cleanEdges(img, src);
+    const img = flatten || points ? remap(src, grid, ...sizeOf(src, grid)) : src;
     return { base: await encode(img, 0.95), warning, outline: outline(grid) };
   },
   async render({ base, finger, mode, bright, strength, edit, editW, editH }) {

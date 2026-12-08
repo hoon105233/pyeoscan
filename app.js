@@ -22,13 +22,12 @@ let busy = false;
 
 const options = () => ({
   flatten: $('flatten').checked,
-  trim: $('trim').checked,
   finger: $('finger').checked,
   mode: $('mode').value,
   bright: Number($('bright').value),
   strength: Number($('strength').value)
 });
-const baseKey = (p, o) => `${p.rotate}|${o.flatten}|${o.trim}|${p.shape}`;
+const baseKey = (p, o) => `${p.rotate}|${o.flatten}|${p.shape}`;
 const outKey = (p, o) => `${baseKey(p, o)}|${o.finger}|${o.mode}|${o.bright}|${o.strength}|${p.version}`;
 const stale = (p, o = options()) => p.key !== outKey(p, o) && p.failed !== outKey(p, o);
 
@@ -45,7 +44,7 @@ async function pump() {
     try {
       if (p.baseKey !== bk) {
         $('status').textContent = `${pages.indexOf(p) + 1}쪽 펴는 중… (처음 한 번은 모델을 불러와서 느려요)`;
-        const r = await call('dewarp', { file: p.file, rotate: p.rotate, flatten: o.flatten, trim: o.trim, points: p.points });
+        const r = await call('dewarp', { file: p.file, rotate: p.rotate, flatten: o.flatten, points: p.points });
         p.base = r.base; p.baseKey = bk; p.outline = r.outline; p.warning = r.warning;
         p.edit = null;  // 모양이 바뀌면 손으로 칠한 위치는 무효
       }
@@ -108,7 +107,7 @@ function add(list) {
   draw(); pump();
 }
 for (const id of ['cam', 'files']) $(id).onchange = e => { add([...e.target.files]); e.target.value = ''; };
-for (const id of ['flatten', 'trim', 'finger', 'mode', 'bright', 'strength']) $(id).onchange = () => { draw(); pump(); };
+for (const id of ['flatten', 'finger', 'mode', 'bright', 'strength']) $(id).onchange = () => { draw(); pump(); };
 
 /* ---------- 지우개 편집 ---------- */
 const cv = $('canvas'), g = cv.getContext('2d');
