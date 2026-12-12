@@ -99,6 +99,7 @@ function draw() {
   $('empty').hidden = pages.length > 0;
   const ready = pages.filter(p => p.key === outKey(p, o)).length;
   $('save').disabled = !pages.length || ready !== pages.length;
+  $('seq').disabled = !pages.length;
   if (!busy) $('status').textContent = pages.length ? `${ready}/${pages.length}쪽 준비됨` : '';
 }
 
@@ -170,7 +171,11 @@ $('bApply').onclick = () => {
 const cc = $('cornerCanvas'), cg = cc.getContext('2d');
 let co = null;
 
+let walk = -1;                                        // 한 장씩 맞추기 중인 쪽 번호 (-1이면 꺼짐)
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function openCorners(p) {
+  if (!p.outline) { pump(); for (let n = 0; n < 200 && !p.outline && p.failed == null; n++) await sleep(300); }
+  if (!p.outline) throw new Error('이 쪽은 아직 처리되지 않았어요');
   const bmp = await createImageBitmap(p.file, { imageOrientation: 'from-image' });
   const swap = p.rotate % 180 !== 0;
   const W = swap ? bmp.height : bmp.width, H = swap ? bmp.width : bmp.height;
@@ -185,7 +190,11 @@ async function openCorners(p) {
   cc.width = photo.width + pad * 2; cc.height = photo.height + pad * 2;
   co = { p, photo, pad, points: p.outline.map(q => q.map(v => Math.max(0, Math.min(1, v)))), drag: -1 };
   drawCorners();
-  $('corners').showModal();
+  $('cSeq').hidden = walk < 0;
+  $('cTitle').textContent = walk < 0 ? '' : `${walk + 1} / ${pages.length}쪽`;
+  $('cPrev').disabled = walk <= 0;
+  $('cNext').textContent = walk >= pages.length - 1 ? '마지막 쪽 완료 ✔' : '다음 쪽 ▶';
+  if (!$('corners').open) $('corners').showModal();
 }
 const toCanvas = ([x, y]) => [co.pad + x * co.photo.width, co.pad + y * co.photo.height];
 function drawCorners() {
@@ -233,13 +242,35 @@ cc.onpointermove = e => {
   drawCorners();
 };
 cc.onpointerup = cc.onpointercancel = () => { if (co) { co.drag = -1; drawCorners(); } };
+const moved = () => JSON.stringify(co.points) !== JSON.stringify(co.p.outline.map(q => q.map(v => Math.max(0, Math.min(1, v)))));
 const closeCorners = points => {
-  if (points !== undefined) { co.p.points = points; co.p.shape++; }
+  if (points !== undefined && (points === null || moved() || co.p.points)) { co.p.points = points; co.p.shape++; }
+  walk = -1;
   $('corners').close(); draw(); pump();
 };
 $('cAuto').onclick = () => closeCorners(null);
 $('cCancel').onclick = () => closeCorners();
 $('cApply').onclick = () => closeCorners(co.points);
+
+/* 한 장씩 이어서 맞추기: 바꾼 쪽만 적용하고 다음 쪽 화면을 바로 연다 (처리는 뒤에서 계속됨) */
+async function step(d) {
+  if (moved() || co.p.points) { co.p.points = co.points; co.p.shape++; }
+  const j = walk + d;
+  if (j < 0 || j >= pages.length) return closeCorners();
+  walk = j;
+  draw(); pump();
+  try { await openCorners(pages[j]); }
+  catch (err) { alert('모서리 화면을 열지 못했어요: ' + err.message); closeCorners(); }
+}
+$('cNext').onclick = () => step(1);
+$('cPrev').onclick = () => step(-1);
+$('seq').onclick = async () => {
+  if (!pages.length) return;
+  walk = 0;
+  try { await openCorners(pages[0]); }
+  catch (err) { walk = -1; alert('모서리 화면을 열지 못했어요: ' + err.message); }
+};
+$('corners').oncancel = () => { walk = -1; };
 
 /* ---------- PDF ---------- */
 $('save').onclick = async () => {

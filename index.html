@@ -43,7 +43,7 @@ dialog::backdrop{background:#000a}
 </head>
 <body>
 <header>
-  <h1>펴스캔 <small style="font-size:12px;color:var(--sub)">v5</small></h1>
+  <h1>펴스캔 <small style="font-size:12px;color:var(--sub)">v6</small></h1>
   <p>책·문서 사진을 펴서 PDF로. 사진은 이 기기 안에서만 처리돼요.</p>
   <p id="offline"></p>
 </header>
@@ -51,6 +51,7 @@ dialog::backdrop{background:#000a}
   <div class="panel row">
     <label class="btn primary">📷 촬영<input id="cam" type="file" accept="image/*" capture="environment" hidden></label>
     <label class="btn">🖼 사진 여러 장 선택<input id="files" type="file" accept="image/*" multiple hidden></label>
+    <button id="seq" disabled>📐 모서리 한 장씩 맞추기</button>
   </div>
   <div class="panel row">
     <label><input id="flatten" type="checkbox" checked> 종이 찾아서 펴기</label>
@@ -93,10 +94,11 @@ dialog::backdrop{background:#000a}
 </dialog>
 
 <dialog id="corners">
-  <div>점을 끌어 파란 선을 종이 가장자리에 맞추고 <b>적용</b>을 눌러 주세요. 큰 점은 모서리, 작은 점은 휜 정도예요.</div>
+  <div><b id="cTitle"></b> 점을 끌어 파란 선을 종이 가장자리에 맞춰 주세요. 큰 점은 모서리, 작은 점은 휜 정도예요.</div>
   <canvas id="cornerCanvas"></canvas>
   <div class="row" style="justify-content:flex-end;gap:6px">
     <button id="cAuto">자동으로 되돌리기</button><button id="cCancel">취소</button><button id="cApply" class="primary">적용</button>
+    <span id="cSeq" class="row" style="gap:6px" hidden><button id="cPrev">◀ 이전 쪽</button><button id="cNext" class="primary">다음 쪽 ▶</button></span>
   </div>
 </dialog>
 
